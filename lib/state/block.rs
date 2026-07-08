@@ -619,3 +619,206 @@ pub fn disconnect_tip(
         .map_err(DbError::from)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        path::{Path, PathBuf},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use bitcoin::hashes::Hash as _;
+    use rand::SeedableRng as _;
+    use sneed::Env;
+
+    use super::*;
+    use crate::{
+        authorization::{SigningKey, authorize, get_address},
+        types::{
+            Accumulator, Output, OutputContent, PointedOutput, Transaction,
+            Txid, hash,
+        },
+    };
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "photon-state-test-{}-{unique}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
+    fn test_state() -> (TestDir, Env, State) {
+        let dir = TestDir::new();
+        let mut opts = heed::EnvOpenOptions::new();
+        opts.map_size(10 * 1024 * 1024).max_dbs(State::NUM_DBS);
+        let env = unsafe { Env::open(&opts, dir.path()) }.unwrap();
+        let state = State::new(&env).unwrap();
+        (dir, env, state)
+    }
+
+    fn sat(value: u64) -> bitcoin::Amount {
+        bitcoin::Amount::from_sat(value)
+    }
+
+    fn signing_key(seed: u8) -> SigningKey {
+        SigningKey::from_seeds(
+            &[seed; 32],
+            &[seed.wrapping_add(1); 32],
+            &[seed.wrapping_add(2); 32],
+        )
+    }
+
+    fn seed_utxo_set(env: &Env, state: &State, utxos: &[PointedOutput]) {
+        let mut accumulator = Accumulator::default();
+        let mut accumulator_diff = AccumulatorDiff::default();
+        let mut rwtxn = env.write_txn().unwrap();
+        for pointed_output in utxos {
+            state
+                .utxos
+                .put(
+                    &mut rwtxn,
+                    &OutPointKey::from(&pointed_output.outpoint),
+                    &pointed_output.output,
+                )
+                .unwrap();
+            accumulator_diff.insert(pointed_output.into());
+        }
+        accumulator.apply_diff(accumulator_diff).unwrap();
+        state
+            .utreexo_accumulator
+            .put(&mut rwtxn, &(), &accumulator)
+            .unwrap();
+        rwtxn.commit().unwrap();
+    }
+
+    #[test]
+    fn apply_block_accepts_outpoint_hash_mismatch_and_corrupts_accumulator() {
+        let (_dir, env, state) = test_state();
+        let signing_key_a = signing_key(1);
+        let address_a = get_address(&signing_key_a.verifying_key());
+
+        let outpoint_a = OutPoint::Regular {
+            txid: Txid([1u8; 32]),
+            vout: 0,
+        };
+        let output_a = Output {
+            address: address_a,
+            content: OutputContent::Value(sat(10_000)),
+        };
+        let pointed_a = PointedOutput {
+            outpoint: outpoint_a,
+            output: output_a.clone(),
+        };
+
+        let outpoint_b = OutPoint::Regular {
+            txid: Txid([2u8; 32]),
+            vout: 0,
+        };
+        let output_b = Output {
+            address: crate::types::Address([2u8; 20]),
+            content: OutputContent::Value(sat(20_000)),
+        };
+        let pointed_b = PointedOutput {
+            outpoint: outpoint_b,
+            output: output_b.clone(),
+        };
+        seed_utxo_set(&env, &state, &[pointed_a.clone(), pointed_b.clone()]);
+
+        let rotxn = env.read_txn().unwrap();
+        let proof_for_b = state
+            .get_utreexo_proof(&rotxn, std::iter::once(&pointed_b))
+            .unwrap();
+        let utxo_hash_b = hash(&pointed_b);
+        drop(rotxn);
+
+        let transaction = Transaction {
+            inputs: vec![(outpoint_a, utxo_hash_b)],
+            proof: proof_for_b,
+            outputs: vec![Output {
+                address: address_a,
+                content: OutputContent::Value(sat(9_000)),
+            }],
+        };
+        let mut rng = rand::rngs::StdRng::from_seed([9u8; 32]);
+        let authorized_transaction =
+            authorize(&mut rng, &[(address_a, &signing_key_a)], transaction)
+                .unwrap();
+        let body = Body::new(vec![authorized_transaction], vec![]);
+
+        let filled_transaction = FilledTransaction {
+            transaction: body.transactions[0].clone(),
+            spent_utxos: vec![output_a.clone()],
+        };
+        let rotxn = env.read_txn().unwrap();
+        let mut header_accumulator = state.get_accumulator(&rotxn).unwrap();
+        let merkle_root = Body::modify_memforest(
+            &body.coinbase,
+            &[filled_transaction],
+            &mut header_accumulator.0,
+        )
+        .unwrap();
+        let header = Header {
+            merkle_root,
+            prev_side_hash: None,
+            prev_main_hash: bitcoin::BlockHash::all_zeros(),
+            roots: header_accumulator.get_roots(),
+        };
+        drop(rotxn);
+
+        let mut rwtxn = env.write_txn().unwrap();
+        state.apply_block(&mut rwtxn, &header, &body).unwrap();
+        rwtxn.commit().unwrap();
+
+        let rotxn = env.read_txn().unwrap();
+        assert!(
+            state
+                .utxos
+                .try_get(&rotxn, &OutPointKey::from(&outpoint_a))
+                .unwrap()
+                .is_none(),
+            "the DB spent outpoint A"
+        );
+        assert_eq!(
+            state
+                .utxos
+                .try_get(&rotxn, &OutPointKey::from(&outpoint_b))
+                .unwrap(),
+            Some(output_b),
+            "the DB still exposes outpoint B as unspent"
+        );
+
+        let accumulator = state.get_accumulator(&rotxn).unwrap();
+        assert!(
+            accumulator
+                .prove(&[BitcoinNodeHash::from(&pointed_a)])
+                .is_ok(),
+            "outpoint A remains in the accumulator"
+        );
+        assert!(
+            accumulator
+                .prove(&[BitcoinNodeHash::from(&pointed_b)])
+                .is_err(),
+            "outpoint B was removed from the accumulator"
+        );
+    }
+}
